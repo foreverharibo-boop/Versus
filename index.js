@@ -31,6 +31,11 @@ let origFetch = null;
 let slotCount = 2;
 let activeResult = null;
 let panelScrollTop = 0;
+let workPanel = null;
+let historyPanel = null;
+let historyOpen = false;
+let workScrollTop = 0;
+const resultViews = new WeakMap();
 const pendingTranslations = new Set();
 const slotPromptOverrides = {}; // { 0: { 'main': true, 'jailbreak': false }, ... }
 
@@ -242,6 +247,9 @@ function buildUI() {
     backdrop.addEventListener('click', (e) => { if (e.target === backdrop) togglePanel(); });
     const panel = document.createElement('div');
     panel.id = 'vs-panel';
+    workPanel = document.createElement('div');
+    historyPanel = document.createElement('div');
+    panel.appendChild(workPanel);
     backdrop.appendChild(panel);
     document.documentElement.appendChild(backdrop);
 
@@ -278,20 +286,39 @@ function togglePanel() {
     }
 }
 
+function resetViewScroll(view) {
+    if (view === workPanel) workScrollTop = 0;
+    if (view !== workPanel || !historyOpen) {
+        panelScrollTop = 0;
+        const panel = document.querySelector('#vs-panel');
+        if (panel) panel.scrollTop = 0;
+    }
+}
+
+function returnToWork() {
+    const panel = document.querySelector('#vs-panel');
+    if (!panel || !workPanel) return;
+    historyOpen = false;
+    panel.replaceChildren(workPanel);
+    panelScrollTop = workScrollTop;
+    panel.scrollTop = workScrollTop;
+}
+
 function populatePresets() {
     const presets = getPresetList();
     const profiles = getProfileList();
     const settings = getSettings();
     const lastSlots = settings.lastSlots || [];
+    const root = workPanel || document;
 
     for (let i = 0; i < slotCount; i++) {
-        const sel = document.querySelector(`#vs-sel-${i}`);
+        const sel = root.querySelector(`#vs-sel-${i}`);
         if (sel) {
             sel.innerHTML = '<option value="">선택</option>';
             presets.forEach(p => { const o = document.createElement('option'); o.value = p.value; o.textContent = p.name; sel.appendChild(o); });
             if (lastSlots[i]?.preset) sel.value = lastSlots[i].preset;
         }
-        const prof = document.querySelector(`#vs-profile-${i}`);
+        const prof = root.querySelector(`#vs-profile-${i}`);
         if (prof) {
             prof.innerHTML = '<option value="">현재 프로필 유지</option>';
             profiles.forEach(p => { const o = document.createElement('option'); o.value = p.value; o.textContent = p.name; prof.appendChild(o); });
@@ -303,10 +330,9 @@ function populatePresets() {
 // ── Views ──
 
 function renderSetup() {
-    const panel = document.querySelector('#vs-panel');
+    const panel = workPanel || document.querySelector('#vs-panel');
     if (!panel) return;
-    panelScrollTop = 0;
-    panel.scrollTop = 0;
+    resetViewScroll(panel);
 
     let slotsHTML = '';
     for (let i = 0; i < slotCount; i++) {
@@ -391,10 +417,9 @@ function saveSlotCount() {
 }
 
 async function renderPromptConfig(slotIdx, presetValue, presetName) {
-    const panel = document.querySelector('#vs-panel');
+    const panel = workPanel || document.querySelector('#vs-panel');
     if (!panel) return;
-    panelScrollTop = 0;
-    panel.scrollTop = 0;
+    resetViewScroll(panel);
 
     const originalPreset = getCurrentPresetValue();
     const needSwitch = originalPreset !== presetValue;
@@ -518,13 +543,13 @@ async function renderPromptConfig(slotIdx, presetValue, presetName) {
     });
 }
 
-function renderResult(data) {
-    const panel = document.querySelector('#vs-panel');
+function renderResult(data, fromHistory = false) {
+    const panel = (fromHistory ? historyPanel : workPanel) || document.querySelector('#vs-panel');
     if (!panel) return;
-    activeResult = data;
+    if (!fromHistory) activeResult = data;
+    resultViews.set(panel, data);
     ensureResultId(data);
-    panelScrollTop = 0;
-    panel.scrollTop = 0;
+    resetViewScroll(panel);
     const saved = isResultSaved(data);
 
     const cardsHTML = data.results.map((r, i) => `
@@ -559,16 +584,18 @@ function renderResult(data) {
                 <button class="vs-btn vs-btn-sub" id="vs-retry">다시 비교</button>
                 <button class="vs-btn vs-btn-primary" id="vs-save" ${saved ? 'disabled' : ''}>${saved ? '저장됨' : '저장'}</button>
             </div>
+            ${fromHistory ? '' : '<button class="vs-btn vs-btn-ghost" id="vs-show-history">히스토리</button>'}
             <button class="vs-btn vs-btn-ghost" id="vs-back">← 돌아가기</button>
         </div>
     `;
 
     panel.querySelector('#vs-close')?.addEventListener('click', togglePanel);
     panel.querySelector('#vs-retry')?.addEventListener('click', () => {
-        if (pendingTranslations.size) {
-            showToast('번역이 끝난 뒤 비교를 시작해주세요.');
+        if (isGenerating || pendingTranslations.size) {
+            showToast('진행 중인 생성이나 번역이 끝난 뒤 다시 눌러주세요.');
             return;
         }
+        if (fromHistory) returnToWork();
         renderSetup();
         startComparison();
     });
@@ -577,7 +604,8 @@ function renderResult(data) {
         const btn = panel.querySelector('#vs-save');
         if (btn) { btn.textContent = '저장됨'; btn.disabled = true; }
     });
-    panel.querySelector('#vs-back')?.addEventListener('click', renderSetup);
+    panel.querySelector('#vs-back')?.addEventListener('click', fromHistory ? renderHistory : renderSetup);
+    panel.querySelector('#vs-show-history')?.addEventListener('click', renderHistory);
 
     // Insert buttons
     panel.querySelectorAll('.vs-insert').forEach(btn => {
@@ -599,7 +627,7 @@ function renderResult(data) {
             if (!result || pendingTranslations.has(result)) return;
             if (result.translation) {
                 result.showTranslation = !result.showTranslation;
-                updateTranslationView(data, idx);
+                updateTranslationView(data, idx, panel);
                 return;
             }
             if (isGenerating || pendingTranslations.size) {
@@ -625,15 +653,14 @@ function renderResult(data) {
                 showToast('번역 실패');
             } finally {
                 pendingTranslations.delete(result);
-                updateTranslationView(data, idx);
+                updateTranslationView(data, idx, panel);
             }
         });
     });
 }
 
-function updateTranslationView(data, idx) {
-    const panel = document.querySelector('#vs-panel');
-    if (activeResult !== data || !panel?.querySelector('#vs-save')) return;
+function updateTranslationView(data, idx, panel) {
+    if (!panel || resultViews.get(panel) !== data || !panel.querySelector('#vs-save')) return;
     const result = data.results[idx];
     const body = panel.querySelector(`#vs-body-${idx}`);
     const button = panel.querySelector(`.vs-translate[data-idx="${idx}"]`);
@@ -672,10 +699,14 @@ function insertAsCharMessage(text) {
 }
 
 function renderHistory() {
-    const panel = document.querySelector('#vs-panel');
+    const outerPanel = document.querySelector('#vs-panel');
+    if (!outerPanel) return;
+    if (!historyOpen) workScrollTop = outerPanel.scrollTop;
+    historyOpen = true;
+    const panel = historyPanel;
     if (!panel) return;
-    panelScrollTop = 0;
-    panel.scrollTop = 0;
+    outerPanel.replaceChildren(panel);
+    resetViewScroll(panel);
     const settings = getSettings();
     const items = settings.history || [];
 
@@ -710,14 +741,14 @@ function renderHistory() {
         </div>
     `;
     panel.querySelector('#vs-close')?.addEventListener('click', togglePanel);
-    panel.querySelector('#vs-back')?.addEventListener('click', renderSetup);
+    panel.querySelector('#vs-back')?.addEventListener('click', returnToWork);
     panel.querySelectorAll('.vs-view').forEach(b => b.addEventListener('click', () => {
         const item = settings.history[parseInt(b.dataset.idx)];
         if (item) {
             // Edit a working copy so unsaved translations do not alter the archive.
             ensureResultId(item);
             saveSettingsDebounced();
-            renderResult(structuredClone(item));
+            renderResult(structuredClone(item), true);
         }
     }));
     panel.querySelectorAll('.vs-del').forEach(b => b.addEventListener('click', () => {
@@ -860,8 +891,7 @@ async function startComparison() {
         stopFetchIntercept();
         isGenerating = false;
         abortRequested = false;
-        const s = document.querySelector('#vs-stop');
-        if (s) s.style.display = 'none';
+        stopBtn.style.display = 'none';
         if (btn) { btn.disabled = false; btn.textContent = '비교'; }
     }
 }

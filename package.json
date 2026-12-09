@@ -2,7 +2,11 @@
   "private": true,
   "scripts": {
     "test": "node --test tests/history.unit.cjs",
-    "test:browser": "node --test tests/results.test.cjs"
+    "test:browser": "node --test tests/results.test.cjs",
+    "test:dom": "node --test tests/navigation.test.cjs"
   },
-  "devDependencies": { "playwright": "1.57.0" }
+  "devDependencies": {
+    "playwright": "1.57.0",
+    "linkedom": "0.18.15"
+  }
 }

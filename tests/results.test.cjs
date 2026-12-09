@@ -128,7 +128,6 @@ test('legacy history translates in place and deletion during translation stays d
         await page.click('.vs-translate');
         assert.equal(await page.evaluate(() => saved.Versus.history.length), 1);
         await page.click('#vs-back');
-        await page.click('#vs-show-history');
         await page.click('.vs-del');
         await page.evaluate(() => finish('이전 결과 번역'));
         assert.equal(await page.evaluate(() => saved.Versus.history.length), 0);
