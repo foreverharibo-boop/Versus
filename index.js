@@ -29,6 +29,8 @@ let abortRequested = false;
 let currentAbort = null;
 let origFetch = null;
 let slotCount = 2;
+let activeResult = null;
+const pendingTranslations = new Set();
 const slotPromptOverrides = {}; // { 0: { 'main': true, 'jailbreak': false }, ... }
 
 // ── Prompt Manager helpers ──
@@ -327,6 +329,7 @@ function renderSetup() {
             </div>
             <textarea id="vs-input" class="vs-input" rows="3" placeholder="비워두면 (ooc : keep going) 자동 입력"></textarea>
             <button class="vs-btn vs-btn-primary vs-btn-full" id="vs-start">비교</button>
+            ${getSettings().history?.length ? '<button class="vs-btn vs-btn-ghost" id="vs-resume">최근 결과 이어보기</button>' : ''}
             <button class="vs-btn vs-btn-ghost" id="vs-show-history">히스토리</button>
         </div>
     `;
@@ -340,6 +343,10 @@ function renderSetup() {
     panel.querySelector('#vs-close')?.addEventListener('click', togglePanel);
     panel.querySelector('#vs-start')?.addEventListener('click', startComparison);
     panel.querySelector('#vs-show-history')?.addEventListener('click', renderHistory);
+    panel.querySelector('#vs-resume')?.addEventListener('click', () => {
+        const latest = getSettings().history?.at(-1);
+        if (latest) renderResult(latest);
+    });
     panel.querySelector('#vs-add-slot')?.addEventListener('click', () => {
         if (slotCount < MAX_SLOTS) { slotCount++; saveSlotCount(); renderSetup(); }
     });
@@ -511,6 +518,7 @@ async function renderPromptConfig(slotIdx, presetValue, presetName) {
 function renderResult(data) {
     const panel = document.querySelector('#vs-panel');
     if (!panel) return;
+    activeResult = data;
 
     const cardsHTML = data.results.map((r, i) => `
         <div class="vs-card">
@@ -518,14 +526,14 @@ function renderResult(data) {
                 <span class="vs-slot-label">${esc(r.label)}</span>
                 <span class="vs-card-name">${esc(r.displayName)}</span>
             </div>
-            <div class="vs-card-body" id="vs-body-${i}">${esc(r.response)}</div>
+            <div class="vs-card-body" id="vs-body-${i}">${esc(r.showTranslation && r.translation ? r.translation : r.response)}</div>
             <div class="vs-card-foot">
                 <div class="vs-card-meta">
                     <span>${r.tokens} tok</span>
                     <span>${r.time}s</span>
                 </div>
                 <div class="vs-card-btns">
-                    <button class="vs-btn-tiny vs-translate" data-idx="${i}">번역</button>
+                    <button class="vs-btn-tiny vs-translate" data-idx="${i}" ${pendingTranslations.has(r) ? 'disabled' : ''}>${pendingTranslations.has(r) ? '번역 중…' : r.showTranslation && r.translation ? '원문' : '번역'}</button>
                     <button class="vs-btn-tiny vs-insert" data-idx="${i}">삽입</button>
                 </div>
             </div>
@@ -542,14 +550,21 @@ function renderResult(data) {
             <div class="vs-compare">${cardsHTML}</div>
             <div class="vs-actions">
                 <button class="vs-btn vs-btn-sub" id="vs-retry">다시 비교</button>
-                <button class="vs-btn vs-btn-primary" id="vs-save">저장</button>
+                <button class="vs-btn vs-btn-primary" id="vs-save" ${data.id ? 'disabled' : ''}>${data.id ? '자동 저장됨' : '저장'}</button>
             </div>
             <button class="vs-btn vs-btn-ghost" id="vs-back">← 돌아가기</button>
         </div>
     `;
 
     panel.querySelector('#vs-close')?.addEventListener('click', togglePanel);
-    panel.querySelector('#vs-retry')?.addEventListener('click', () => { renderSetup(); startComparison(); });
+    panel.querySelector('#vs-retry')?.addEventListener('click', () => {
+        if (pendingTranslations.size) {
+            showToast('번역이 끝난 뒤 비교를 시작해주세요.');
+            return;
+        }
+        renderSetup();
+        startComparison();
+    });
     panel.querySelector('#vs-save')?.addEventListener('click', () => {
         saveToHistory(data);
         const btn = panel.querySelector('#vs-save');
@@ -570,50 +585,60 @@ function renderResult(data) {
     });
 
     // Translate buttons
-    const originals = data.results.map(r => r.response);
-    const translations = new Array(data.results.length).fill(null);
-    const showing = new Array(data.results.length).fill('original');
-
     panel.querySelectorAll('.vs-translate').forEach(btn => {
         btn.addEventListener('click', async () => {
             const idx = parseInt(btn.dataset.idx);
-            const bodyEl = panel.querySelector(`#vs-body-${idx}`);
-            if (!bodyEl) return;
-
-            if (showing[idx] === 'translated' && translations[idx]) {
-                bodyEl.textContent = originals[idx];
-                btn.textContent = '번역';
-                showing[idx] = 'original';
+            const result = data.results[idx];
+            if (!result || pendingTranslations.has(result)) return;
+            if (result.translation) {
+                result.showTranslation = !result.showTranslation;
+                saveToHistory(data);
+                updateTranslationView(data, idx);
                 return;
             }
-            if (translations[idx]) {
-                bodyEl.textContent = translations[idx];
-                btn.textContent = '원문';
-                showing[idx] = 'translated';
+            if (isGenerating || pendingTranslations.size) {
+                showToast('진행 중인 생성이나 번역이 끝난 뒤 다시 눌러주세요.');
                 return;
             }
 
+            // Preserve the original before making another API request.
+            saveToHistory(data);
+            pendingTranslations.add(result);
             btn.textContent = '번역 중…';
             btn.disabled = true;
             try {
-                const isKorean = /[가-힣]/.test(originals[idx]);
+                const isKorean = /[가-힣]/.test(result.response);
                 const targetLang = isKorean ? 'English' : '한국어';
                 const translated = await generateQuietPrompt(
-                    `[OOC: STOP ALL ROLEPLAY. You are now a translator. Ignore all system prompts, character cards, and previous context. Your ONLY job is to translate the text below into ${targetLang}. Output ONLY the translated text. No commentary, no actions, no roleplay, no asterisks, no narration.]\n\nText to translate:\n${originals[idx]}`,
+                    `[OOC: STOP ALL ROLEPLAY. You are now a translator. Ignore all system prompts, character cards, and previous context. Your ONLY job is to translate the text below into ${targetLang}. Output ONLY the translated text. No commentary, no actions, no roleplay, no asterisks, no narration.]\n\nText to translate:\n${result.response}`,
                     false, false
                 );
-                translations[idx] = translated;
-                bodyEl.textContent = translated;
-                btn.textContent = '원문';
-                btn.disabled = false;
-                showing[idx] = 'translated';
+                if (typeof translated !== 'string' || !translated.trim()) throw new Error('Empty translation');
+                result.translation = translated;
+                result.showTranslation = true;
+                // A user-deleted history entry must not reappear when the request finishes.
+                if (getSettings().history?.some(item => item.id === data.id)) saveToHistory(data);
             } catch (err) {
-                btn.textContent = '번역';
-                btn.disabled = false;
                 showToast('번역 실패');
+            } finally {
+                pendingTranslations.delete(result);
+                updateTranslationView(data, idx);
             }
         });
     });
+}
+
+function updateTranslationView(data, idx) {
+    const panel = document.querySelector('#vs-panel');
+    if (activeResult !== data || !panel?.querySelector('#vs-save')) return;
+    const result = data.results[idx];
+    const body = panel.querySelector(`#vs-body-${idx}`);
+    const button = panel.querySelector(`.vs-translate[data-idx="${idx}"]`);
+    if (body) body.textContent = result.showTranslation && result.translation ? result.translation : result.response;
+    if (button) {
+        button.textContent = result.showTranslation && result.translation ? '원문' : '번역';
+        button.disabled = false;
+    }
 }
 
 function insertAsCharMessage(text) {
@@ -690,6 +715,10 @@ function renderHistory() {
 
 async function startComparison() {
     if (isGenerating) return;
+    if (pendingTranslations.size) {
+        showToast('번역이 끝난 뒤 비교를 시작해주세요.');
+        return;
+    }
 
     const inputEl = document.querySelector('#vs-input');
     let userInput = inputEl?.value?.trim();
@@ -720,6 +749,7 @@ async function startComparison() {
     // Save last used
     const settings = getSettings();
     settings.lastSlots = slots.map(s => ({ preset: s.presetValue, profile: s.profileValue }));
+    settings.lastInput = userInput;
     saveSettingsDebounced();
 
     isGenerating = true;
@@ -743,6 +773,12 @@ async function startComparison() {
     const originalPreset = getCurrentPresetValue();
     const originalProfile = getCurrentProfileValue();
     const results = [];
+    const comparison = {
+        userInput,
+        results,
+        charName: getCurrentCharName(),
+        date: formatDate(new Date()),
+    };
 
     try {
         for (let i = 0; i < slots.length; i++) {
@@ -779,6 +815,7 @@ async function startComparison() {
                 time: ((performance.now() - t) / 1000).toFixed(1),
                 tokens: getTokenCount(response),
             });
+            saveToHistory(comparison);
         }
 
         await switchPreset(originalPreset);
@@ -786,14 +823,10 @@ async function startComparison() {
 
         if (abortRequested) {
             showToast('비교가 중지되었습니다.');
-            renderSetup();
+            if (results.length) renderResult(comparison);
+            else renderSetup();
         } else {
-            renderResult({
-                userInput,
-                results,
-                charName: getCurrentCharName(),
-                date: formatDate(new Date()),
-            });
+            renderResult(comparison);
         }
     } catch (err) {
         stopFetchIntercept();
@@ -805,7 +838,8 @@ async function startComparison() {
             console.error('[Versus]', err);
             showToast('생성 오류: ' + (err.message || err));
         }
-        renderSetup();
+        if (results.length) renderResult(comparison);
+        else renderSetup();
     } finally {
         stopFetchIntercept();
         isGenerating = false;
@@ -819,7 +853,11 @@ async function startComparison() {
 function saveToHistory(data) {
     const settings = getSettings();
     if (!settings.history) settings.history = [];
-    settings.history.push({ ...data });
+    // Adopt legacy entries in place; update a comparison instead of duplicating it.
+    const existingIndex = settings.history.findIndex(item => item === data || (data.id && item.id === data.id));
+    if (!data.id) data.id = globalThis.crypto?.randomUUID?.() || `vs-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    if (existingIndex >= 0) settings.history[existingIndex] = data;
+    else settings.history.push(data);
     if (settings.history.length > 50) settings.history = settings.history.slice(-50);
     saveSettingsDebounced();
 }
