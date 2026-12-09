@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/history.unit.cjs",
+    "test:browser": "node --test tests/results.test.cjs"
+  },
+  "devDependencies": { "playwright": "1.57.0" }
+}
