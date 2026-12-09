@@ -41,16 +41,16 @@ async function compare(page) {
     await page.waitForFunction(() => calls.length === 1);
     await page.evaluate(() => finish('First output'));
     await page.waitForFunction(() => calls.length === 2);
-    assert.equal(await page.evaluate(() => saved.Versus.history[0].results.length), 1);
+    assert.equal(await page.evaluate(() => getSettings().history.length), 0);
     await page.evaluate(() => finish('Second output'));
     await page.waitForSelector('#vs-body-1');
 }
 
-test('close during translation, reopen, navigate away, and reload saved results', async () => {
+test('closing restores the live result; only Save archives it for later', async () => {
     const page = await setup();
     try {
         await compare(page);
-        assert.equal(await page.evaluate(() => saved.Versus.history.length), 1);
+        assert.equal(await page.evaluate(() => getSettings().history.length), 0);
         await page.click('.vs-translate[data-idx="0"]');
         await page.click('#vs-close');
         await page.evaluate(() => finish('첫 번째 번역'));
@@ -59,8 +59,8 @@ test('close during translation, reopen, navigate away, and reload saved results'
         assert.equal(await page.textContent('#vs-body-1'), 'Second output');
 
         await page.click('.vs-translate[data-idx="1"]');
-        await page.click('#vs-back');
-        await page.click('#vs-resume');
+        await page.dispatchEvent('#vs-backdrop', 'click');
+        await page.click('#vs-wand-btn');
         assert.equal(await page.isDisabled('.vs-translate[data-idx="1"]'), true);
         await page.evaluate(() => finish('두 번째 번역'));
         await page.waitForFunction(() => document.querySelector('#vs-body-1').textContent === '두 번째 번역');
@@ -70,10 +70,13 @@ test('close during translation, reopen, navigate away, and reload saved results'
         assert.equal(await page.evaluate(() => chat[0].mes), 'Second output');
         assert.equal(await page.evaluate(() => calls.length), 4);
 
+        assert.equal(await page.evaluate(() => getSettings().history.length), 0);
+        await page.click('#vs-save');
         const saved = await page.evaluate(() => window.saved);
         const reloaded = await setup(saved);
         try {
-            await reloaded.click('#vs-resume');
+            await reloaded.click('#vs-show-history');
+            await reloaded.click('.vs-view');
             assert.equal(await reloaded.textContent('#vs-body-0'), 'First output');
             assert.equal(await reloaded.textContent('#vs-body-1'), '두 번째 번역');
             await reloaded.click('.vs-translate[data-idx="0"]');
@@ -91,12 +94,13 @@ test('navigation to a different result is not overwritten by a pending translati
         await page.click('.vs-translate[data-idx="0"]');
         await page.evaluate(() => {
             const other = { userInput: 'Other', results: [{ label: 'A', displayName: 'Other', response: 'Other output', time: 1, tokens: 2 }] };
-            saveToHistory(other);
+            window.pendingResult = activeResult;
             renderResult(other);
             finish('첫 번째 번역');
         });
         assert.equal(await page.textContent('#vs-body-0'), 'Other output');
-        assert.equal(await page.evaluate(() => saved.Versus.history[0].results[0].translation), '첫 번째 번역');
+        assert.equal(await page.evaluate(() => pendingResult.results[0].translation), '첫 번째 번역');
+        assert.equal(await page.evaluate(() => getSettings().history.length), 0);
     } finally { await page.close(); }
 });
 
@@ -111,7 +115,7 @@ test('a failed or stopped second generation preserves the first output', async (
             await page.evaluate(() => fail(new Error('Request interrupted')));
             await page.waitForSelector('#vs-body-0');
             assert.equal(await page.textContent('#vs-body-0'), 'First output');
-            assert.equal(await page.evaluate(() => saved.Versus.history[0].results.length), 1);
+            assert.equal(await page.evaluate(() => getSettings().history.length), 0);
         } finally { await page.close(); }
     }
 });
@@ -119,7 +123,8 @@ test('a failed or stopped second generation preserves the first output', async (
 test('legacy history translates in place and deletion during translation stays deleted', async () => {
     const page = await setup({ Versus: { history: [{ userInput: 'Legacy', results: [{ label: 'A', displayName: 'Legacy', response: 'Legacy output', time: 1, tokens: 2 }] }] } });
     try {
-        await page.click('#vs-resume');
+        await page.click('#vs-show-history');
+        await page.click('.vs-view');
         await page.click('.vs-translate');
         assert.equal(await page.evaluate(() => saved.Versus.history.length), 1);
         await page.click('#vs-back');
@@ -141,5 +146,18 @@ test('failed translation retains the original and can be retried', async () => {
         await page.click('.vs-translate[data-idx="0"]');
         await page.evaluate(() => finish('재시도 번역'));
         assert.equal(await page.textContent('#vs-body-0'), '재시도 번역');
+    } finally { await page.close(); }
+});
+
+
+test('unsaved setup selections and text survive close and reopen without a resume button', async () => {
+    const page = await setup();
+    try {
+        await page.fill('#vs-input', 'Unsubmitted input');
+        await page.click('#vs-close');
+        await page.click('#vs-wand-btn');
+        assert.equal(await page.inputValue('#vs-sel-0'), 'one');
+        assert.equal(await page.inputValue('#vs-input'), 'Unsubmitted input');
+        assert.equal(await page.locator('#vs-resume').count(), 0);
     } finally { await page.close(); }
 });

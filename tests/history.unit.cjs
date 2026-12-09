@@ -36,24 +36,26 @@ function setup(generate) {
         setTimeout: fn => fn(),
     };
     vm.createContext(sandbox);
-    vm.runInContext(`${source}\nglobalThis.api = { saveToHistory, getSettings, startComparison, abortGeneration };`, sandbox);
-    return { ...sandbox.api, saved: () => saved, sandbox };
+    vm.runInContext(`${source}\nglobalThis.api = { saveToHistory, getSettings, startComparison, abortGeneration, togglePanel, isResultSaved, currentResult: () => activeResult };`, sandbox);
+    return { ...sandbox.api, saved: () => saved, elements, sandbox };
 }
 
-test('a comparison is saved after each slot without duplicate history entries', async () => {
+test('completed comparisons stay in memory until explicitly saved', async () => {
     let calls = 0;
     const env = setup(async () => {
         calls++;
-        if (calls === 2) assert.equal(env.saved().Versus.history[0].results[0].response, 'Output 1');
+        if (calls === 2) assert.equal(env.currentResult().results[0].response, 'Output 1');
         return `Output ${calls}`;
     });
     await env.startComparison();
+    assert.equal(env.saved().Versus.history.length, 0);
+    assert.deepEqual(Array.from(env.currentResult().results, r => r.response), ['Output 1', 'Output 2']);
+    env.saveToHistory(env.currentResult());
     assert.equal(env.saved().Versus.history.length, 1);
-    assert.deepEqual(env.saved().Versus.history[0].results.map(r => r.response), ['Output 1', 'Output 2']);
     assert.equal(env.saved().Versus.lastInput, 'Test input');
 });
 
-test('second-slot failures and cancellation retain the first saved result', async () => {
+test('second-slot failures and cancellation retain the first result without archiving it', async () => {
     for (const cancel of [false, true]) {
         let calls = 0;
         const env = setup(async () => {
@@ -62,9 +64,9 @@ test('second-slot failures and cancellation retain the first saved result', asyn
             throw new Error('Interrupted');
         });
         await env.startComparison();
-        assert.equal(env.saved().Versus.history.length, 1);
-        assert.equal(env.saved().Versus.history[0].results.length, 1);
-        assert.equal(env.saved().Versus.history[0].results[0].response, 'Completed output');
+        assert.equal(env.saved().Versus.history.length, 0);
+        assert.equal(env.currentResult().results.length, 1);
+        assert.equal(env.currentResult().results[0].response, 'Completed output');
     }
 });
 
@@ -93,4 +95,37 @@ test('keep the most recent 50 comparisons and update by stable identity', () => 
     env.saveToHistory(copy);
     assert.equal(env.getSettings().history.length, 50);
     assert.equal(env.saved().Versus.history[49].results[0].response, 'Updated');
+});
+
+
+test('working changes do not mutate saved snapshots until Save is pressed again', () => {
+    const env = setup();
+    const data = { results: [{ response: 'Original' }] };
+    env.saveToHistory(data);
+    assert.equal(env.isResultSaved(data), true);
+    data.results[0].translation = '번역';
+    assert.equal(env.getSettings().history[0].results[0].translation, undefined);
+    assert.equal(env.isResultSaved(data), false);
+    env.saveToHistory(data);
+    assert.equal(env.getSettings().history.length, 1);
+    assert.equal(env.isResultSaved(data), true);
+});
+
+test('closing and reopening preserves the exact screen, input, selections and scroll', () => {
+    const env = setup();
+    const panel = { style: {}, scrollTop: 123, innerHTML: 'Existing result screen' };
+    env.elements['#vs-panel'] = panel;
+    env.elements['#vs-backdrop'] = { style: {} };
+    env.togglePanel();
+    panel.scrollTop = 123;
+    env.elements['#vs-sel-0'].value = 'unsaved-selection';
+    env.elements['#vs-input'].value = 'Unsubmitted input';
+    env.togglePanel();
+    panel.scrollTop = 0;
+    env.togglePanel();
+    assert.equal(panel.innerHTML, 'Existing result screen');
+    assert.equal(panel.scrollTop, 123);
+    assert.equal(env.elements['#vs-sel-0'].value, 'unsaved-selection');
+    assert.equal(env.elements['#vs-input'].value, 'Unsubmitted input');
+    assert.equal(env.saved(), undefined);
 });

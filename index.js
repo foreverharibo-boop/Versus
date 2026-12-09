@@ -30,6 +30,7 @@ let currentAbort = null;
 let origFetch = null;
 let slotCount = 2;
 let activeResult = null;
+let panelScrollTop = 0;
 const pendingTranslations = new Set();
 const slotPromptOverrides = {}; // { 0: { 'main': true, 'jailbreak': false }, ... }
 
@@ -268,8 +269,11 @@ function togglePanel() {
             border-radius: 14px !important; box-shadow: 0 6px 32px rgba(0,0,0,0.25) !important;
             overflow-y: auto !important; overflow-x: hidden !important; text-shadow: none !important;
         `;
-        populatePresets();
+        // Reuse the live screen, including unsaved controls and translation state.
+        // Repopulating here used to reset selections when reopening the panel.
+        if (panel) panel.scrollTop = panelScrollTop;
     } else {
+        panelScrollTop = document.querySelector('#vs-panel')?.scrollTop || 0;
         backdrop.style.cssText = 'display: none !important;';
     }
 }
@@ -301,6 +305,8 @@ function populatePresets() {
 function renderSetup() {
     const panel = document.querySelector('#vs-panel');
     if (!panel) return;
+    panelScrollTop = 0;
+    panel.scrollTop = 0;
 
     let slotsHTML = '';
     for (let i = 0; i < slotCount; i++) {
@@ -329,7 +335,6 @@ function renderSetup() {
             </div>
             <textarea id="vs-input" class="vs-input" rows="3" placeholder="비워두면 (ooc : keep going) 자동 입력"></textarea>
             <button class="vs-btn vs-btn-primary vs-btn-full" id="vs-start">비교</button>
-            ${getSettings().history?.length ? '<button class="vs-btn vs-btn-ghost" id="vs-resume">최근 결과 이어보기</button>' : ''}
             <button class="vs-btn vs-btn-ghost" id="vs-show-history">히스토리</button>
         </div>
     `;
@@ -343,10 +348,6 @@ function renderSetup() {
     panel.querySelector('#vs-close')?.addEventListener('click', togglePanel);
     panel.querySelector('#vs-start')?.addEventListener('click', startComparison);
     panel.querySelector('#vs-show-history')?.addEventListener('click', renderHistory);
-    panel.querySelector('#vs-resume')?.addEventListener('click', () => {
-        const latest = getSettings().history?.at(-1);
-        if (latest) renderResult(latest);
-    });
     panel.querySelector('#vs-add-slot')?.addEventListener('click', () => {
         if (slotCount < MAX_SLOTS) { slotCount++; saveSlotCount(); renderSetup(); }
     });
@@ -392,6 +393,8 @@ function saveSlotCount() {
 async function renderPromptConfig(slotIdx, presetValue, presetName) {
     const panel = document.querySelector('#vs-panel');
     if (!panel) return;
+    panelScrollTop = 0;
+    panel.scrollTop = 0;
 
     const originalPreset = getCurrentPresetValue();
     const needSwitch = originalPreset !== presetValue;
@@ -519,6 +522,10 @@ function renderResult(data) {
     const panel = document.querySelector('#vs-panel');
     if (!panel) return;
     activeResult = data;
+    ensureResultId(data);
+    panelScrollTop = 0;
+    panel.scrollTop = 0;
+    const saved = isResultSaved(data);
 
     const cardsHTML = data.results.map((r, i) => `
         <div class="vs-card">
@@ -550,7 +557,7 @@ function renderResult(data) {
             <div class="vs-compare">${cardsHTML}</div>
             <div class="vs-actions">
                 <button class="vs-btn vs-btn-sub" id="vs-retry">다시 비교</button>
-                <button class="vs-btn vs-btn-primary" id="vs-save" ${data.id ? 'disabled' : ''}>${data.id ? '자동 저장됨' : '저장'}</button>
+                <button class="vs-btn vs-btn-primary" id="vs-save" ${saved ? 'disabled' : ''}>${saved ? '저장됨' : '저장'}</button>
             </div>
             <button class="vs-btn vs-btn-ghost" id="vs-back">← 돌아가기</button>
         </div>
@@ -592,7 +599,6 @@ function renderResult(data) {
             if (!result || pendingTranslations.has(result)) return;
             if (result.translation) {
                 result.showTranslation = !result.showTranslation;
-                saveToHistory(data);
                 updateTranslationView(data, idx);
                 return;
             }
@@ -601,8 +607,7 @@ function renderResult(data) {
                 return;
             }
 
-            // Preserve the original before making another API request.
-            saveToHistory(data);
+            // Keep this live result in memory; only the Save button archives it.
             pendingTranslations.add(result);
             btn.textContent = '번역 중…';
             btn.disabled = true;
@@ -616,8 +621,6 @@ function renderResult(data) {
                 if (typeof translated !== 'string' || !translated.trim()) throw new Error('Empty translation');
                 result.translation = translated;
                 result.showTranslation = true;
-                // A user-deleted history entry must not reappear when the request finishes.
-                if (getSettings().history?.some(item => item.id === data.id)) saveToHistory(data);
             } catch (err) {
                 showToast('번역 실패');
             } finally {
@@ -638,6 +641,12 @@ function updateTranslationView(data, idx) {
     if (button) {
         button.textContent = result.showTranslation && result.translation ? '원문' : '번역';
         button.disabled = false;
+    }
+    const saveButton = panel.querySelector('#vs-save');
+    const saved = isResultSaved(data);
+    if (saveButton) {
+        saveButton.textContent = saved ? '저장됨' : '저장';
+        saveButton.disabled = saved;
     }
 }
 
@@ -665,6 +674,8 @@ function insertAsCharMessage(text) {
 function renderHistory() {
     const panel = document.querySelector('#vs-panel');
     if (!panel) return;
+    panelScrollTop = 0;
+    panel.scrollTop = 0;
     const settings = getSettings();
     const items = settings.history || [];
 
@@ -702,7 +713,12 @@ function renderHistory() {
     panel.querySelector('#vs-back')?.addEventListener('click', renderSetup);
     panel.querySelectorAll('.vs-view').forEach(b => b.addEventListener('click', () => {
         const item = settings.history[parseInt(b.dataset.idx)];
-        if (item) renderResult(item);
+        if (item) {
+            // Edit a working copy so unsaved translations do not alter the archive.
+            ensureResultId(item);
+            saveSettingsDebounced();
+            renderResult(structuredClone(item));
+        }
     }));
     panel.querySelectorAll('.vs-del').forEach(b => b.addEventListener('click', () => {
         settings.history.splice(parseInt(b.dataset.idx), 1);
@@ -815,7 +831,7 @@ async function startComparison() {
                 time: ((performance.now() - t) / 1000).toFixed(1),
                 tokens: getTokenCount(response),
             });
-            saveToHistory(comparison);
+            activeResult = comparison;
         }
 
         await switchPreset(originalPreset);
@@ -850,14 +866,24 @@ async function startComparison() {
     }
 }
 
+function ensureResultId(data) {
+    if (!data.id) data.id = globalThis.crypto?.randomUUID?.() || `vs-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function isResultSaved(data) {
+    const saved = getSettings().history?.find(item => data.id && item.id === data.id);
+    return !!saved && JSON.stringify(saved) === JSON.stringify(data);
+}
+
 function saveToHistory(data) {
     const settings = getSettings();
     if (!settings.history) settings.history = [];
     // Adopt legacy entries in place; update a comparison instead of duplicating it.
     const existingIndex = settings.history.findIndex(item => item === data || (data.id && item.id === data.id));
-    if (!data.id) data.id = globalThis.crypto?.randomUUID?.() || `vs-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    if (existingIndex >= 0) settings.history[existingIndex] = data;
-    else settings.history.push(data);
+    ensureResultId(data);
+    const snapshot = structuredClone(data);
+    if (existingIndex >= 0) settings.history[existingIndex] = snapshot;
+    else settings.history.push(snapshot);
     if (settings.history.length > 50) settings.history = settings.history.slice(-50);
     saveSettingsDebounced();
 }
